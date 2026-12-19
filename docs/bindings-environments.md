@@ -19,7 +19,7 @@ The binding generator supports three runtime targets, selected with `--runtime`:
 | Feature / Capability | Node.js (`--runtime node`) | Browser (`--runtime browser`) | Universal (`--runtime universal`) |
 | :--- | :--- | :--- | :--- |
 | **Default Target** | Yes (when `--runtime` omitted) | No (explicit opt-in) | No (explicit opt-in) |
-| **Simulation Transport** | Local subprocess (`child_process.spawn`) | HTTP API (`globalThis.fetch` to daemon/RPC) | Hybrid: subprocess in Node, HTTP in Browser |
+| **Simulation Transport** | Local subprocess (`child_process.spawn` of the `glassbox`/`glassbox-sim` binary) | HTTP API (`fetch` to `<rpcUrl>/glassbox/simulate` and `/glassbox/debug`) | Subprocess in Node, HTTP `fetch` in browser |
 | **Node.js Built-in Imports** | `child_process` statically imported | **None** (`child_process`/`fs` omitted/stubbed) | Dynamic/lazy `require('child_process')` in Node |
 | **Stellar SDK Transport** | Node.js HTTP/HTTPS transport | Browser `window.fetch` / `globalThis.fetch` | Auto-selected (`_pickFetch`) |
 | **Bundler Compatibility** | Node runtimes only (Webpack/Vite error if unpolyfilled) | Safe for Vite, Webpack, esbuild, Rollup | Safe for bundlers with conditional exports |
@@ -30,6 +30,14 @@ The binding generator supports three runtime targets, selected with `--runtime`:
 ---
 
 ### Environment Examples
+
+Pick the example that matches where the generated client will run:
+
+| Your runtime | `--runtime` flag | Simulation transport |
+|---|---|---|
+| Node.js backend, CLI tool, or test harness with the `glassbox`/`glassbox-sim` binary on `PATH` | `node` (default) | Local simulator subprocess via `child_process` |
+| Browser app, extension, or bundler target — restricted environment with no `child_process`/`fs`/`path` (see [ADR-003 Tier 5](adr/003-trust-boundaries.md)) | `browser` | HTTP `fetch` to a Glassbox simulation endpoint |
+| Shared isomorphic package consumed by Node, browsers, and Electron renderers | `universal` | Subprocess in Node, HTTP `fetch` elsewhere |
 
 #### 1. Node.js Environment Example (Default)
 
@@ -42,7 +50,7 @@ glassbox generate-bindings contract.wasm --runtime node --output ./src/bindings
 
 ```typescript
 import { MyContractClient } from './src/bindings';
-import { ErstSimulator } from './src/bindings/Glassbox-integration';
+import { SimulationResult } from './src/bindings/Glassbox-integration';
 import * as StellarSdk from '@stellar/stellar-sdk';
 
 const sourceKeypair = StellarSdk.Keypair.fromSecret(process.env.STELLAR_SECRET_KEY!);
@@ -62,7 +70,9 @@ const simResult = await client.transfer(
   { simulate: true },
 );
 
-console.log('Simulation status:', simResult.simulation?.status);
+// CallResult.simulation is typed `unknown`; narrow it to SimulationResult.
+const simulation = simResult.simulation as SimulationResult | undefined;
+console.log('Simulation status:', simulation?.status);
 ```
 
 #### 2. Browser Environment Example (Vite / Webpack / Web App)
@@ -90,29 +100,23 @@ Frontend application usage with HTTP simulation:
 
 ```typescript
 import { MyContractClient } from './src/bindings';
-import { ErstSimulator } from './src/bindings/Glassbox-integration';
 
-// In browser environments, ErstSimulator communicates over HTTP with a remote or local Glassbox daemon/RPC
-const sim = new ErstSimulator({
-  network: 'testnet',
-  rpcUrl: 'https://soroban-testnet.stellar.org',
-  // Inject custom fetch with authorization or CORS headers:
-  fetch: (url, init) => {
-    return window.fetch(url, {
-      ...init,
-      headers: {
-        ...init?.headers,
-        'X-Client-App': 'MyDApp/1.0',
-      },
-    });
-  },
-});
-
+// The browser build has no child_process: with enableSimulation the client
+// routes simulate/debug calls through globalThis.fetch. rpcUrl is used for
+// both the Soroban RPC server and simulation, so it must point at a service
+// that implements POST /glassbox/simulate and /glassbox/debug in addition to
+// the Soroban RPC API — the public Soroban RPC URLs do not serve those routes.
 const client = new MyContractClient({
   contractId: 'CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQAHHAGCN4B2',
   network: 'testnet',
+  rpcUrl: 'https://glassbox-sim.example.com',
+  enableSimulation: true,
 });
 ```
+
+Simulation requests always use `globalThis.fetch`; `provider.fetch` (see
+[Custom Soroban RPC Provider](#custom-soroban-rpc-provider)) applies only to
+the contract RPC server.
 
 #### 3. Universal Environment Example (Isomorphic Node + Browser + Electron)
 
@@ -146,7 +150,7 @@ const client = new MyContractClient({
 | Failure Scenario | Observed Error | Root Cause | Remediation |
 | :--- | :--- | :--- | :--- |
 | **Node Target in Browser Bundler** | `Module not found: Can't resolve 'child_process'` (Webpack / Vite) | Default `--runtime node` statically imports `child_process`. Browsers do not provide POSIX process primitives. | Regenerate bindings with `--runtime browser` or `--runtime universal`. |
-| **Browser Simulation Without Endpoint** | `TypeError: Failed to fetch` or `NetworkError when attempting to fetch resource` | Browser target cannot spawn binaries; it queries the simulator via HTTP. | Start the local simulation daemon via `glassbox daemon` or supply a valid `rpcUrl` in `ErstConfig`. |
+| **Browser/Universal Simulation Without Endpoint** | `TypeError: Failed to fetch` or `Glassbox HTTP error 404` | Browser builds cannot spawn `glassbox`; `ErstSimulator` POSTs to `<rpcUrl>/glassbox/simulate`. | Point `rpcUrl` at a service implementing the Glassbox simulation routes (`/glassbox/simulate`, `/glassbox/debug`); the public Soroban RPC URLs do not serve them. |
 | **Node < 18 on Universal Target** | `Error: Cannot find module 'node-fetch'` | Universal target on older Node.js lacks native `globalThis.fetch` and requires the fallback package. | Install `node-fetch` (`npm install node-fetch@2`) or upgrade the Node runtime to version 18 or newer. |
 | **Missing Contract Spec in WASM** | `contract spec not found in WASM file` | The WASM binary was compiled without contract specification metadata (`contractspecv0` section). | Rebuild the contract with Soroban CLI (`soroban contract build`) to retain the spec section. |
 
@@ -209,9 +213,12 @@ external ABI file with `--spec-file`.
 
 ### Generating a JSON ABI from a contract
 
+`glassbox abi` reads a compiled WASM binary and prints the contract spec;
+`--format json` emits the canonical JSON ABI that `--spec-file` accepts:
+
 ```bash
-# Export the ABI from a deployed contract:
-glassbox abi --contract-id CDLZFC3... --network testnet --json > contract-abi.json
+# Export the ABI from a compiled contract:
+glassbox abi --format json contract.wasm > contract-abi.json
 
 # Generate bindings from the exported ABI:
 glassbox generate-bindings \
@@ -222,10 +229,13 @@ glassbox generate-bindings \
 
 ### Generating bindings from an XDR spec file
 
-```bash
-# Extract the raw spec section from a WASM file:
-glassbox abi --wasm contract.wasm --xdr > contract.xdr
+An XDR spec file must contain the raw bytes of the WASM `contractspecv0`
+custom section (concatenated XDR `ScSpecEntry` values). Glassbox does not
+currently ship a command that dumps this section, so extract it from the WASM
+binary with a WASM toolchain or obtain it from contract build artifacts, then
+save the payload as `contract.xdr`:
 
+```bash
 # Generate bindings from the XDR spec:
 glassbox generate-bindings \
   --spec-file contract.xdr \
@@ -324,6 +334,9 @@ Flags:
       --spec-format <fmt>  Spec file format: json, xdr (auto-detected when omitted)
       --debug-metadata     Emit ABI metadata objects and withDebugMetadata() wrappers
       --wasm-source <path> Source path hint embedded in debug metadata
+      --no-embed-metadata  Disable @glassbox-bindings-meta headers (disables staleness detection)
+      --json               Emit the generation summary as JSON
+      --format <fmt>       Output format: text or json
 ```
 
 ---
